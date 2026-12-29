@@ -72,6 +72,7 @@ class DuckDBCSVTools:
         self.counter = 0
         self.result_id = 0
         self.snapshot = None
+        self.graph_cache = {}
 
     def quote_identifier(self, value):
         if not isinstance(value, str) or not value:
@@ -391,6 +392,103 @@ class DuckDBCSVTools:
         if len(statements) != 1 or statements[0].type != duckdb.StatementType.SELECT:
             raise ValueError(message)
 
+    def clear_graph(self, keep_outputs=False):
+        retained = {}
+        for node, stage in self.graph_cache.items():
+            if keep_outputs and stage['output']:
+                retained[node] = {**stage, 'reusable': False}
+            else:
+                self.conn.execute(f'DROP TABLE IF EXISTS temp.main."__duck_node_{node}"')
+        self.graph_cache = retained
+        return {'success': True}
+
+    def graph_output(self, node):
+        if type(node) is not int or not self.graph_cache.get(node, {}).get('output'):
+            return {'success': False, 'error': 'Run the workflow again to capture this output.'}
+        return self._run(f'SELECT * FROM temp.main."__duck_node_{node}"', single_select=True)
+
+    def execute_graph(self, plan, refresh=False):
+        index, active = (0, False)
+        try:
+            if not isinstance(plan, list) or not 1 <= len(plan) <= 30:
+                raise ValueError('Choose a workflow with 1 to 30 steps.')
+            known, last = (set(), {})
+            for index, stage in enumerate(plan):
+                node, inputs = (stage['id'], stage['inputs'])
+                if type(node) is not int or not 1 <= node <= 10 ** 9 or node in known or (not isinstance(inputs, list)) or (len(inputs) > 2) or any((type(parent) is not int or parent not in known for parent in inputs)) or (type(stage['output']) is not bool) or (type(stage['reusable']) is not bool):
+                    raise ValueError('Invalid workflow connections.')
+                known.add(node)
+                for parent in inputs:
+                    last[parent] = index
+                self.require_single_select(stage['sql'], 'Every step must be one SELECT query.')
+            if not plan[-1]['output']:
+                raise ValueError('Select a final workflow output.')
+            self.conn.execute('BEGIN TRANSACTION')
+            active = True
+            for node in self.graph_cache.keys() - known:
+                self.conn.execute(f'DROP TABLE temp.main."__duck_node_{node}"')
+            cache, hits, samples, checks = ({}, set(), {}, {})
+            sizes = {}
+            counts, timings, reused = ([], [], [])
+            cells, budget, warnings = (2000000, self.SAMPLE_BUDGET, {})
+            discard = {}
+            for index, stage in enumerate(plan):
+                started = time.perf_counter()
+                node, sql = (stage['id'], stage['sql'])
+                quoted = f'"__duck_node_{node}"'
+                previous = self.graph_cache.get(node)
+                hit = bool(not refresh and previous and stage['reusable'] and previous['reusable'] and (previous['sql'] == sql) and (previous['inputs'] == stage['inputs']) and all((parent in hits for parent in stage['inputs'])))
+                if hit:
+                    hits.add(node)
+                    count = previous['count']
+                else:
+                    count = self.conn.execute(f'CREATE OR REPLACE TEMP TABLE {quoted} AS {sql}').fetchone()[0]
+                if stage.get('audit'):
+                    audit = stage['audit']
+                    if audit.get('partition') == 'BAD':
+                        bad = count
+                    elif audit.get('partition') == 'GOOD':
+                        bad = sizes[stage['inputs'][0]] - count
+                    else:
+                        self.require_single_select(audit['sql'], 'A quality check must be one SELECT query.')
+                        bad = self.conn.execute(f"SELECT count(*) FROM ({audit['sql']}) AS failures").fetchone()[0]
+                    checks[index] = bad
+                    if audit['stop'] and bad:
+                        raise ValueError(f'{bad:,} rows failed the quality check. Inspect exceptions before running again.')
+                if index < len(plan) - 1:
+                    budget = self._capture_sample(quoted, count, index, samples, warnings, budget)
+                sizes[node] = count
+                cost = count * max(1, stage['columns'])
+                if stage['output'] or (stage['reusable'] and cost <= cells):
+                    cache[node] = {**stage, 'count': count}
+                    if not stage['output']:
+                        cells -= cost
+                else:
+                    discard.setdefault(last.get(node, index), []).append(node)
+                for expired in discard.pop(index, []):
+                    self.conn.execute(f'DROP TABLE temp.main."__duck_node_{expired}"')
+                counts.append(count)
+                reused.append(hit)
+                timings.append(round((time.perf_counter() - started) * 1000, 2))
+
+            def commit():
+                nonlocal active
+                self.conn.execute('COMMIT')
+                active = False
+                self.graph_cache = cache
+            result = self._run(f'SELECT * FROM temp.main.{quoted}', single_select=True, finish=commit)
+            if not result['success']:
+                result['stage'] = index
+                return result
+            timings[-1] += result['elapsed_ms']
+            result.update(counts=counts, stage_ms=timings, samples=samples, sample_warnings=warnings, reused=reused, checks=checks)
+            return result
+        except Exception as error:
+            return {'success': False, 'error': str(error), 'stage': index}
+        finally:
+            if active:
+                self.conn.execute('ROLLBACK')
+
     def execute_recipe(self, sql):
         return self._run(sql, single_select=True)
 
@@ -401,26 +499,62 @@ class DuckDBCSVTools:
         for name, _ in stages[:-1]:
             if name is not None and (not re.fullmatch('__+duck_stage_[0-9]+', name) or self.identifier_key(name) in names):
                 raise ValueError('Invalid recipe stage name.')
+    SAMPLE_BUDGET = 1024 * 1024
+
+    def _capture_sample(self, table, count, index, samples, warnings, budget):
+        try:
+            sample, size = self._stage_sample(table, count, min(budget, 128 * 1024))
+        except Exception as error:
+            warnings[index] = type(error).__name__
+            return budget
+        if sample is not None:
+            samples[index] = sample
+        return budget - size
+
+    def _stage_sample(self, table, count, budget):
+        if budget <= 0:
+            return (None, 0)
+        cursor = self.conn.execute(f'SELECT * FROM temp.main.{table} LIMIT 100')
+        if len(cursor.description) > 100:
+            return (None, 0)
+        sample = {'columns': [item[0] for item in cursor.description], 'types': [str(item[1]) for item in cursor.description], 'rows': count, 'truncated': count > 100, 'data': []}
+        size = len(json.dumps(sample))
+        if size > budget:
+            return (None, 0)
+        while (row := cursor.fetchone()) is not None:
+            if any((isinstance(cell, (str, bytes)) and len(cell) > 8192 for cell in row)):
+                return (None, 0)
+            values = [self.json_cell(cell) for cell in row]
+            size += len(json.dumps(values)) + 2
+            if size > budget:
+                return (None, 0)
+            sample['data'].append(values)
+        return (sample, size)
 
     def execute_recipe_stages(self, stages):
         created, counts, began, committed = ([], [], False, False)
+        timings, samples, budget, warnings = ([], {}, self.SAMPLE_BUDGET, {})
         try:
             self.conn.execute('BEGIN TRANSACTION')
             began = True
             self.check_stages(stages)
             for index, (name, sql) in enumerate(stages[:-1]):
                 try:
+                    started = time.perf_counter()
                     self.require_single_select(sql, 'A recipe runs as one SELECT query per step. Use the SQL workbench for other statements.')
                     if name is None:
                         counts.append(self.conn.execute(f'SELECT count(*) FROM ({sql}) AS input').fetchone()[0])
+                        timings.append(round((time.perf_counter() - started) * 1000, 2))
                         continue
                     quoted = '"' + name + '"'
-                    self.conn.execute(f'CREATE OR REPLACE TEMP TABLE {quoted} AS {sql}')
+                    count = self.conn.execute(f'CREATE OR REPLACE TEMP TABLE {quoted} AS {sql}').fetchone()[0]
                     created.append(quoted)
-                    counts.append(self.conn.execute(f'SELECT count(*) FROM temp.main.{quoted}').fetchone()[0])
+                    counts.append(count)
+                    budget = self._capture_sample(quoted, count, index, samples, warnings, budget)
                     while len(created) > 1:
                         self.conn.execute(f'DROP TABLE IF EXISTS temp.main.{created[0]}')
                         created.pop(0)
+                    timings.append(round((time.perf_counter() - started) * 1000, 2))
                 except Exception as error:
                     return {'success': False, 'error': str(error), 'stage': index}
 
@@ -439,6 +573,9 @@ class DuckDBCSVTools:
                     result['stage'] = len(stages) - 1
                 return result
             result['counts'] = counts + [result['rows']]
+            result['stage_ms'] = timings + [result['elapsed_ms']]
+            result['samples'] = samples
+            result['sample_warnings'] = warnings
             return result
         except Exception as error:
             return {'success': False, 'error': str(error)}
@@ -663,12 +800,37 @@ class DuckDBCSVTools:
                     for row in batch:
                         sheet.append([cell(value) for value in row])
                 rows.append(count)
-            self.export_stages(stages, names, write)
+            if all((type(node) is int for node in stages)):
+                for index in names:
+                    node = stages[index]
+                    if not self.graph_cache.get(node, {}).get('output'):
+                        raise ValueError('Run the workflow again to capture this output.')
+                    write(index, f'SELECT * FROM temp.main."__duck_node_{node}"')
+            else:
+                self.export_stages(stages, names, write)
             book.save(self.WORKBOOK_PATH)
             return {'success': True, 'send_file': self.send_file(self.WORKBOOK_PATH, remove=True), 'rows': rows}
         except Exception as error:
             self.discard_workbook(book)
             return {'success': False, 'error': str(error) or f'{type(error).__name__} while building the workbook. Use Download CSV instead.'}
+
+    def export_branch_csv(self, sql):
+        path = '/tmp/duck_branch.csv'
+        try:
+            self.require_single_select(sql, 'A branch must be one SELECT query.')
+            cursor = self.conn.execute(sql)
+            count = 0
+            with open(path, 'w', encoding='utf-8', newline='') as output:
+                writer = csv.writer(output, lineterminator='\r\n')
+                protect = self.neutralize_spreadsheet_formula
+                writer.writerow([protect(item[0]) for item in cursor.description])
+                while (batch := cursor.fetchmany(512)):
+                    writer.writerows(([protect(value) for value in row] for row in batch))
+                    count += len(batch)
+            return {'success': True, 'send_file': self.send_file(path, remove=True), 'rows': count}
+        except Exception as error:
+            self.discard_snapshot({'path': path})
+            return {'success': False, 'error': str(error)}
 
     def export_recipe_parquet(self, stages):
         path = self.PARQUET_PATH
@@ -694,8 +856,10 @@ class DuckDBCSVTools:
 csv_tools = DuckDBCSVTools()
 
 def worker_call(method, args_json):
-    allowed = {'get_version', 'load_csv_file', 'load_excel_file', 'load_additional_sheet', 'reload_table_with_headers', 'replace_file', 'drop_table', 'get_table_info', 'preview_query', 'execute_query', 'execute_recipe', 'execute_recipe_stages', 'export_to_csv', 'export_to_tsv', 'check_export_to_xlsx', 'export_to_xlsx', 'export_recipe_workbook', 'export_recipe_parquet'}
+    allowed = {'clear_graph', 'execute_graph', 'graph_output', 'get_version', 'load_csv_file', 'load_excel_file', 'load_additional_sheet', 'reload_table_with_headers', 'replace_file', 'drop_table', 'get_table_info', 'preview_query', 'execute_query', 'execute_recipe', 'execute_recipe_stages', 'export_to_csv', 'export_to_tsv', 'check_export_to_xlsx', 'export_to_xlsx', 'export_recipe_workbook', 'export_recipe_parquet', 'export_branch_csv'}
     if method not in allowed:
         raise ValueError('Unknown engine operation')
     result = getattr(csv_tools, method)(*json.loads(args_json))
+    if result.get('success', True) and method in {'load_csv_file', 'load_excel_file', 'load_additional_sheet', 'reload_table_with_headers', 'replace_file', 'drop_table', 'execute_query', 'execute_recipe', 'execute_recipe_stages'}:
+        csv_tools.clear_graph(keep_outputs=method == 'drop_table')
     return json.dumps(result, allow_nan=False)

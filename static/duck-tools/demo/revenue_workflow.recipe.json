@@ -1,0 +1,16 @@
+{
+  "format": "duck-tools.recipe",
+  "version": 3,
+  "name": "Monthly revenue review",
+  "layout": "flow",
+  "sql": "",
+  "sources": [{"table":"revenue_review","filename":"revenue_review.csv","origin":"sample"}],
+  "steps": [
+    {"id":1,"kind":"source","table":"revenue_review","alias":"Monthly revenue"},
+    {"id":2,"from":1,"kind":"clean","columns":["branch"],"casing":"UPPER","spacing":"COLLAPSE","blanks":"NULL","fill":"","alias":"Standardize names"},
+    {"id":3,"from":2,"kind":"parameter","name":"target","type":"DOUBLE","value":"10000"},
+    {"id":4,"from":3,"kind":"quality","column":"revenue","rule":"MINIMUM","reference":"target","policy":"BAD","alias":"Needs review"},
+    {"id":5,"from":3,"kind":"quality","column":"revenue","rule":"MINIMUM","reference":"target","policy":"GOOD","alias":"On target"},
+    {"id":6,"from":5,"kind":"window","operation":"MOVING_AVG","size":"3","column":"revenue","sorts":[{"column":"month","direction":"ASC"}],"groups":["branch"],"output":"average_last_three","alias":"Branch trends"}
+  ]
+}
